@@ -1,3 +1,6 @@
+#if defined(__APPLE__)
+# define __APPLE_USE_RFC_3542
+#endif
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -18,21 +21,21 @@
 
 #define BUFLEN 512
 
-#if defined(IP_RECVDSTADDR)
-# define DSTADDR_SOCKOPT IP_RECVDSTADDR
-# define DSTADDR_DATASIZE (CMSG_SPACE(sizeof(struct in6_addr)))
-# define dstaddr(x) (CMSG_DATA(x))
+// The socket is IPv6 (IPv4 arrives as ::ffff:a.b.c.d), so the
+// destination address of each query comes as an IPV6_PKTINFO control
+// message. RFC 3542 systems enable it with IPV6_RECVPKTINFO; older
+// RFC 2292 systems use IPV6_PKTINFO for both.
+#if defined(IPV6_RECVPKTINFO)
+# define RECVPKTINFO_SOCKOPT IPV6_RECVPKTINFO
 #elif defined(IPV6_PKTINFO)
-# define DSTADDR_SOCKOPT IPV6_PKTINFO
-# define DSTADDR_DATASIZE (CMSG_SPACE(sizeof(struct in6_pktinfo)))
-# define dstaddr(x) (&(((struct in6_pktinfo *)(CMSG_DATA(x)))->ipi6_addr))
+# define RECVPKTINFO_SOCKOPT IPV6_PKTINFO
 #else
 # error "can't determine socket option"
 #endif
 
 union control_data {
   struct cmsghdr cmsg;
-  unsigned char data[DSTADDR_DATASIZE];
+  unsigned char data[CMSG_SPACE(sizeof(struct in6_pktinfo))];
 };
 
 typedef enum {
@@ -465,7 +468,10 @@ static int open_listen_socket(const dns_opt_t *opt) {
       goto out;
     }
     int sockopt = 1;
-    setsockopt(sock, IPPROTO_IPV6, DSTADDR_SOCKOPT, &sockopt, sizeof sockopt);
+    if (setsockopt(sock, IPPROTO_IPV6, RECVPKTINFO_SOCKOPT, &sockopt, sizeof sockopt) == -1)
+      fprintf(stderr, "WARNING: cannot enable IPV6_RECVPKTINFO (%s); on a host with several"
+                      " addresses, replies may leave from a different address than the query"
+                      " was sent to\n", strerror(errno));
     memset((char *) &si_me, 0, sizeof(si_me));
     si_me.sin6_family = AF_INET6;
     si_me.sin6_port = htons(opt->port);
@@ -513,16 +519,18 @@ int dnsserver(dns_opt_t *opt) {
     },
   };
   union control_data cmsg;
-  struct msghdr msg = {
-    .msg_name = &si_other,
-    .msg_namelen = sizeof(si_other),
-    .msg_iov = iov,
-    .msg_iovlen = 1,
-    .msg_control = &cmsg,
-    .msg_controllen = sizeof(cmsg),
-  };
+  struct msghdr msg;
   for (; 1; ++(opt->nRequests))
   {
+    // recvmsg() shrinks msg_namelen / msg_controllen to what it filled
+    // in, so they are reset for every datagram.
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = &si_other;
+    msg.msg_namelen = sizeof(si_other);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = &cmsg;
+    msg.msg_controllen = sizeof(cmsg);
     ssize_t insize = recvmsg(listenSocket, &msg, 0);
 //    unsigned char *addr = (unsigned char*)&si_other.sin_addr.s_addr;
 //    printf("DNS: Request %llu from %i.%i.%i.%i:%i of %i bytes\n", (unsigned long long)(opt->nRequests), addr[0], addr[1], addr[2], addr[3], ntohs(si_other.sin_port), (int)insize);
@@ -533,21 +541,48 @@ int dnsserver(dns_opt_t *opt) {
     if (ret <= 0)
       continue;
 
-    bool handled = false;
+    // Reply from the address the query was sent to. On a host with
+    // several addresses the kernel would otherwise pick the source by
+    // route, and resolvers drop a reply from an unexpected address. The
+    // old loop looked for an IPPROTO_IP control message, which an IPv6
+    // socket never gets, so it always took the sendto() path.
+    struct in6_pktinfo pktinfo;
+    bool have_pktinfo = false;
     for (struct cmsghdr*hdr = CMSG_FIRSTHDR(&msg); hdr; hdr = CMSG_NXTHDR(&msg, hdr))
     {
-      if (hdr->cmsg_level == IPPROTO_IP && hdr->cmsg_type == DSTADDR_SOCKOPT)
+      if (hdr->cmsg_level == IPPROTO_IPV6 && hdr->cmsg_type == IPV6_PKTINFO)
       {
-        msg.msg_iov[0].iov_base = outbuf;
-        msg.msg_iov[0].iov_len = ret;
-        sendmsg(listenSocket, &msg, 0);
-        msg.msg_iov[0].iov_base = inbuf;
-        msg.msg_iov[0].iov_len = sizeof(inbuf);
-        handled = true;
+        memcpy(&pktinfo, CMSG_DATA(hdr), sizeof(pktinfo));
+        have_pktinfo = true;
+        break;
       }
     }
-    if (!handled)
-      sendto(listenSocket, outbuf, ret, 0, (struct sockaddr*)&si_other, sizeof(si_other));
+    bool sent = false;
+    if (have_pktinfo)
+    {
+      // Only the source address is pinned; the outgoing interface is
+      // left to routing.
+      pktinfo.ipi6_ifindex = 0;
+      struct iovec reply_iov = { outbuf, (size_t)ret };
+      union control_data reply_cmsg;
+      memset(&reply_cmsg, 0, sizeof(reply_cmsg));
+      struct msghdr reply;
+      memset(&reply, 0, sizeof(reply));
+      reply.msg_name = &si_other;
+      reply.msg_namelen = msg.msg_namelen;
+      reply.msg_iov = &reply_iov;
+      reply.msg_iovlen = 1;
+      reply.msg_control = &reply_cmsg;
+      reply.msg_controllen = sizeof(reply_cmsg);
+      struct cmsghdr *hdr = CMSG_FIRSTHDR(&reply);
+      hdr->cmsg_level = IPPROTO_IPV6;
+      hdr->cmsg_type = IPV6_PKTINFO;
+      hdr->cmsg_len = CMSG_LEN(sizeof(pktinfo));
+      memcpy(CMSG_DATA(hdr), &pktinfo, sizeof(pktinfo));
+      sent = sendmsg(listenSocket, &reply, 0) == ret;
+    }
+    if (!sent)
+      sendto(listenSocket, outbuf, ret, 0, (struct sockaddr*)&si_other, msg.msg_namelen);
   }
   return 0;
 }
