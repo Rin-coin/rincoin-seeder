@@ -12,6 +12,7 @@
 #include <ctype.h>
 #include <unistd.h>
 #include <errno.h>
+#include <pthread.h>
 
 #include "dns.h"
 
@@ -444,34 +445,39 @@ ssize_t static dnshandle(dns_opt_t *opt, const unsigned char *inbuf, size_t insi
 }
 
 static int listenSocket = -1;
+static pthread_mutex_t listenSocketLock = PTHREAD_MUTEX_INITIALIZER;
 
-int dnsserver(dns_opt_t *opt) {
-  struct sockaddr_in6 si_other;
-  int senderSocket = -1;
-  senderSocket = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
-  if (senderSocket == -1) 
-    return -3;
-
-  int replySocket;
+// Opens and binds the UDP socket that all DNS threads share. Every
+// thread calls this; the first one creates the socket under the lock
+// and the others reuse it. Without the lock, threads starting together
+// could each create a socket and overwrite `listenSocket`, leaving some
+// of them blocked on an unbound socket. On failure the socket is closed
+// again, so each thread reports the error instead of waiting forever.
+static int open_listen_socket(const dns_opt_t *opt) {
+  int ret = 0;
+  pthread_mutex_lock(&listenSocketLock);
   if (listenSocket == -1) {
     struct sockaddr_in6 si_me;
-    if ((listenSocket=socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP))==-1) {
-      listenSocket = -1;
-      return -1;
-    }
-    replySocket = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
-    if (replySocket == -1)
-    {
-      close(listenSocket);
-      return -1;
+    int sock = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == -1) {
+      fprintf(stderr, "ERROR: cannot create UDP socket: %s\n", strerror(errno));
+      ret = -1;
+      goto out;
     }
     int sockopt = 1;
-    setsockopt(listenSocket, IPPROTO_IPV6, DSTADDR_SOCKOPT, &sockopt, sizeof sockopt);
+    setsockopt(sock, IPPROTO_IPV6, DSTADDR_SOCKOPT, &sockopt, sizeof sockopt);
     memset((char *) &si_me, 0, sizeof(si_me));
     si_me.sin6_family = AF_INET6;
     si_me.sin6_port = htons(opt->port);
-    inet_pton(AF_INET6, opt->addr, &si_me.sin6_addr);
-    if (bind(listenSocket, (struct sockaddr*)&si_me, sizeof(si_me))==-1) {
+    // A mistyped -a used to leave the address zeroed, so the seeder
+    // silently listened on every address instead.
+    if (inet_pton(AF_INET6, opt->addr, &si_me.sin6_addr) != 1) {
+      fprintf(stderr, "ERROR: invalid listen address %s\n", opt->addr);
+      close(sock);
+      ret = -2;
+      goto out;
+    }
+    if (bind(sock, (struct sockaddr*)&si_me, sizeof(si_me))==-1) {
       // Make this loud. Pre-existing code returned -2 silently, which
       // meant a failed bind (typically EACCES on port < 1024 when
       // running as a non-root user without CAP_NET_BIND_SERVICE, or
@@ -480,12 +486,25 @@ int dnsserver(dns_opt_t *opt) {
       // process happily kept running, masking the fault. We now log
       // strerror() so the journal makes the cause obvious.
       fprintf(stderr, "ERROR: bind UDP %s:%d failed: %s\n",
-              opt->addr ? opt->addr : "::", opt->port, strerror(errno));
-      fflush(stderr);
-      return -2;
+              opt->addr, opt->port, strerror(errno));
+      close(sock);
+      ret = -2;
+      goto out;
     }
+    listenSocket = sock;
   }
-  
+out:
+  fflush(stderr);
+  pthread_mutex_unlock(&listenSocketLock);
+  return ret;
+}
+
+int dnsserver(dns_opt_t *opt) {
+  struct sockaddr_in6 si_other;
+  int ret = open_listen_socket(opt);
+  if (ret != 0)
+    return ret;
+
   unsigned char inbuf[BUFLEN], outbuf[BUFLEN];
   struct iovec iov[1] = {
     {
