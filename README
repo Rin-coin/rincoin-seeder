@@ -257,7 +257,8 @@ Fields:
   Z   nRefusedNoZone   — query name did not match any configured zone
   F   nRefusedBadFilter— `xHHHH.<zone>` mask was not in the whitelist
                           (returned NOERROR with empty answer section)
-  O   nRefusedFormat   — malformed packet / bad opcode / multi-question
+  O   nRefusedFormat   — malformed packet / bad opcode / multi-question;
+                          also stray responses, which are dropped unanswered
   Q   db               — internal cache misses against the address DB
 
 The same counters are exposed via the in-memory `dns_opt_t` struct in

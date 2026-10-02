@@ -257,8 +257,11 @@ int static write_record_soa(unsigned char** outpos, const unsigned char *outend,
 }
 
 static ssize_t set_error(unsigned char* outbuf, int error) {
+  // Error replies are responses too: set QR, or resolvers and dig see a
+  // malformed packet instead of the rcode below.
+  outbuf[2] |= 128;
   // set error
-  outbuf[3] |= error & 0xF;
+  outbuf[3] = (outbuf[3] & ~15) | (error & 0xF);
   // set counts
   outbuf[4] = 0;  outbuf[5] = 0;
   outbuf[6] = 0;  outbuf[7] = 0;
@@ -274,19 +277,17 @@ ssize_t static dnshandle(dns_opt_t *opt, const unsigned char *inbuf, size_t insi
   // copy id
   outbuf[0] = inbuf[0];
   outbuf[1] = inbuf[1];
-  // copy flags;
-  outbuf[2] = inbuf[2];
-  outbuf[3] = inbuf[3];
-  // clear error
-  outbuf[3] &= ~15;
-  // check qr
-  if (inbuf[2] & 128) { opt->nRefusedFormat++; return set_error(outbuf, 1); } /* printf("Got response?\n"); */
+  // copy flags: only OPCODE and RD (byte 2) and CD (byte 3) are echoed
+  // back (RFC 1035, RFC 6840 5.9). QR / AA are set below, TC, RA, Z, AD
+  // and the rcode never come from the query; an echoed AD bit would claim
+  // DNSSEC-validated data, which this server never provides.
+  outbuf[2] = inbuf[2] & (120 | 1);
+  outbuf[3] = inbuf[3] & 16;
+  // check qr: never answer a response, so that two servers cannot bounce
+  // error replies off each other (or a spoofed source) forever
+  if (inbuf[2] & 128) { opt->nRefusedFormat++; return -1; } /* printf("Got response?\n"); */
   // check opcode
   if (((inbuf[2] & 120) >> 3) != 0) { opt->nRefusedFormat++; return set_error(outbuf, 1); } /* printf("Opcode nonzero?\n"); */
-  // unset TC
-  outbuf[2] &= ~2;
-  // unset RA
-  outbuf[3] &= ~128;
   // check questions
   int nquestion = (inbuf[4] << 8) + inbuf[5];
   if (nquestion == 0) { opt->nRefusedFormat++; return set_error(outbuf, 0); } /* printf("No questions?\n"); */
@@ -325,7 +326,7 @@ ssize_t static dnshandle(dns_opt_t *opt, const unsigned char *inbuf, size_t insi
   // entries are emitted alongside it in the NS RRset for HA setups.
   const char *ns_host = zone->ns.empty() ? "" : zone->ns[0].c_str();
   const char *mbox    = zone->mbox.c_str();
-  if (inend - inpos < 4) return set_error(outbuf, 1);
+  if (inend - inpos < 4) { opt->nRefusedFormat++; return set_error(outbuf, 1); }
   // copy question to output
   memcpy(outbuf+12, inbuf+12, inpos+4 - (inbuf+12));
   // set counts
