@@ -56,6 +56,74 @@ If you want the DNS server to report SOA records, please provide an
 e-mail address (with the @ part replaced by .) using -m. Each `-h`
 must be paired with one `-n` and one `-m`.
 
+QUICKSTART: DNS RECORDS
+-----------------------
+
+Example: the seed name is `seed.example.net`, served by two seeder
+hosts with the public addresses 192.0.2.10 and 198.51.100.20.
+
+1.  In the parent zone (`example.net`), give each seeder host a plain
+    address record and delegate the seed name to those hosts:
+
+        peer1.example.net.  A   192.0.2.10
+        peer2.example.net.  A   198.51.100.20
+        seed.example.net.   NS  peer1.example.net.
+        seed.example.net.   NS  peer2.example.net.
+
+    Add AAAA records only if the seeder also listens on IPv6 there.
+    Do not create any A, AAAA or CNAME record for `seed.example.net`
+    itself; the NS records are the only records at that name.
+
+2.  If the parent zone is hosted on Cloudflare (or any other DNS
+    provider with an HTTP proxy), the `peerN` records must be "DNS
+    only" (grey cloud). A proxied record resolves to the provider's
+    addresses, which do not answer DNS on port 53.
+
+3.  Start the seeder on every host with the same zone and the same NS
+    list as the delegation above:
+
+        ./dnsseed -h seed.example.net \
+                  -n peer1.example.net,peer2.example.net \
+                  -m admin.example.net
+
+    The `-n` names are what the seeder itself returns as the zone's
+    NS records, and many resolvers prefer them to the parent's. If they
+    differ from the delegation (an old name, a proxied name), lookups
+    work at first and then start failing once resolver caches expire.
+
+4.  Open UDP port 53 to the world on every seeder host. TCP is not
+    used; "connection refused" on TCP/53 is expected.
+
+Check the setup, from the outside, in this order:
+
+    # the parent delegates to the seeder hosts (AUTHORITY section)
+    dig @<parent-zone-nameserver> +norecurse NS seed.example.net
+
+    # every seeder answers authoritatively: "flags: qr aa", NOERROR,
+    # and lists the same NS names as the parent
+    dig @192.0.2.10 +norecurse SOA seed.example.net
+    dig @192.0.2.10 +norecurse +short NS seed.example.net
+
+    # node addresses, including the filter Rincoin Community Core asks for
+    dig @192.0.2.10 +short A x1000009.seed.example.net
+
+    # end to end through public resolvers: NOERROR with addresses
+    dig @1.1.1.1 A seed.example.net
+    dig @8.8.8.8 A seed.example.net
+
+What the failures mean:
+  * REFUSED from a seeder: the queried name matches none of its `-h`
+    zones (check for a typo or a leftover zone name).
+  * SERVFAIL with "No Reachable Authority" from a public resolver:
+    no seeder answered; check the delegation, the firewall and the
+    seeder's log.
+  * Each seeder has its own crawler database and picks addresses at
+    random, so two seeders often return overlapping sets. A single
+    answer never repeats an address.
+
+See DEPLOYMENT NOTES below for port 53 privileges, conflicts with
+systemd-resolved, and NS names inside the seed zone itself.
+
 MULTI-ZONE OPERATION
 --------------------
 
