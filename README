@@ -175,7 +175,7 @@ PROTOCOL VERSION & SUBVER
 The seeder advertises `PROTOCOL_VERSION = 70019` and the subver
 string `/RincoinCommunitySeeder:2.1.1/`, the same protocol version
 and the same naming style as the Rincoin Community Core 1.2 line
-(`/RincoinCommunityCore:1.2.1/`). Both are defined at compile time in
+(`/RincoinCore:1.2.1/`). Both are defined at compile time in
 `serialize.h` and `rincoin.cpp` respectively.
 
 Why the number matters:
