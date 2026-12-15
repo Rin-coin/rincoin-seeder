@@ -91,7 +91,7 @@ void CAddrDb::Good_(const CService &addr, int clientV, std::string clientSV, int
   // Re-evaluate membership in goodId on every successful test. IsGood() can
   // turn false for a reachable peer without the peer ever failing a test:
   // once nBestSeenHeight crosses the customized-halving cutoff, peers that
-  // still announce a protocol version below 70018 must leave the DNS
+  // still announce a protocol version below 70019 must leave the DNS
   // answers, and the answers are built from goodId alone.
   if (info.IsGood()) {
     goodId.insert(id);

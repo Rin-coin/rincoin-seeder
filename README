@@ -23,9 +23,9 @@ Features:
   socket (e.g. `seed.rincoin.tech`, `seed.second.domain.org`,
   `seed.otherdomain.net`).
 * announces protocol version 70019 + subver
-  `/RincoinCommunitySeeder:2.1.0/`, in line with Rincoin Community
-  Core 1.2.0, and so stays above the peer protocol floor (70018) that
-  the nodes enforce from the height-840,000 transition on.
+  `/RincoinCommunitySeeder:2.1.1/`, in line with the Rincoin Community
+  Core 1.2 line, and so meets the peer protocol floor (70019 since
+  1.2.1) that the nodes enforce from the height-840,000 transition on.
 * exposes per-thread DNS counters (`nRequests`, `nAnswered`,
   `nRefusedNoZone`, `nRefusedBadFilter`, `nRefusedFormat`) and
   per-second stats output suitable for monitoring (Zabbix / Prometheus
@@ -173,20 +173,20 @@ PROTOCOL VERSION & SUBVER
 -------------------------
 
 The seeder advertises `PROTOCOL_VERSION = 70019` and the subver
-string `/RincoinCommunitySeeder:2.1.0/`, the same protocol version
-and the same naming style as Rincoin Community Core 1.2.0
-(`/RincoinCommunityCore:1.2.0/`). Both are defined at compile time in
+string `/RincoinCommunitySeeder:2.1.1/`, the same protocol version
+and the same naming style as the Rincoin Community Core 1.2 line
+(`/RincoinCommunityCore:1.2.1/`). Both are defined at compile time in
 `serialize.h` and `rincoin.cpp` respectively.
 
 Why the number matters:
   From the height-840,000 transition on, Rincoin Community Core
   disconnects any peer announcing a version below its peer protocol
-  floor of 70018. A seeder that announced less would be unable to
-  finish version negotiation, would never receive `addr` messages,
-  and the database would slowly rot until `IsGood()` rejects every
-  entry. Announcing a higher version than a peer's own is harmless:
-  nodes only enforce minimum versions, and both sides talk at the
-  lower of the two.
+  floor (70019 since 1.2.1, 70018 in 1.2.0). A seeder that announced
+  less would be unable to finish version negotiation, would never
+  receive `addr` messages, and the database would slowly rot until
+  `IsGood()` rejects every entry. Announcing a higher version than a
+  peer's own is harmless: nodes only enforce minimum versions, and
+  both sides talk at the lower of the two.
 
 If a future protocol bump happens, edit `PROTOCOL_VERSION` in
 `serialize.h` and the subver string in `rincoin.cpp::PushVersion()`.
@@ -194,10 +194,12 @@ If a future protocol bump happens, edit `PROTOCOL_VERSION` in
 PEER PROTOCOL FLOOR AFTER THE TRANSITION
 ----------------------------------------
 
-Rincoin Community Core raises its peer protocol floor to 70018 at the
+Rincoin Community Core raises its peer protocol floor to 70019 at the
 height of the subsidy transition (mainnet 840000, testnet 8400): from
 then on nodes refuse any peer that still announces a lower protocol
-version. The seeder mirrors that policy (the option and the constants
+version. (In 1.2.0 the floor was 70018, which the 1.1.0 releases also
+announce; 1.2.1 raised it to 70019, and the seeder follows since
+2.1.1.) The seeder mirrors that policy (the option and the constants
 keep their earlier "customized halving" names):
 
   1.  Every successful `TestNode()` updates a global high-water mark
@@ -205,7 +207,7 @@ keep their earlier "customized halving" names):
   2.  `CAddrInfo::IsGood()` (db.h) treats a peer as not-good — and
       therefore never includes it in DNS answers — when
       `nBestSeenHeight >= nCustomizedHalvingHeight` AND the peer's
-      `clientVersion < 70018`.
+      `clientVersion < 70019`.
   3.  Such peers are *not* banned. They keep being crawled, so an
       operator who later upgrades is re-listed automatically on the
       next successful test cycle without having to wait out a ban
@@ -260,7 +262,9 @@ answers from good nodes that announce at least protocol version N
 first, and from the other good nodes only when there are not enough
 of those. It excludes nobody; it only changes who is listed first
 while older and newer node versions coexist. Example: `--preferversion
-70019` prefers nodes of the Rincoin Community Core 1.2 line.
+70019` prefers nodes of the Rincoin Community Core 1.2 line. Once the
+cutoff above is in force, every good node announces at least 70019 and
+that value has no further effect.
 
 DEPLOYMENT NOTES
 ----------------

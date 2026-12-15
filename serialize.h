@@ -65,15 +65,15 @@ static const unsigned int MAX_SIZE = 0x02000000;
 //
 // Why 70019?
 // ----------
-// It is the protocol version of Rincoin Community Core 1.2.0, the release line
-// this seeder belongs to, so that the two announce the same number.
+// It is the protocol version of the Rincoin Community Core 1.2 line, the
+// release line this seeder belongs to, so that the two announce the same number.
 //
 // What matters for crawling is only that the number is not too low: from the
 // height-840,000 transition on, Rincoin Community Core disconnects any peer
-// that announces a version below 70018 (the peer protocol floor in
-// `Consensus::Params::vMinPeerProtoVersionFloors`). A seeder announcing less
-// could no longer crawl those nodes and its database would slowly rot until
-// no node passed `IsGood()` (see `db.h`).
+// that announces a version below its peer protocol floor
+// (`Consensus::Params::vMinPeerProtoVersionFloors`): 70019 since 1.2.1, 70018
+// in 1.2.0. A seeder announcing less could no longer crawl those nodes and its
+// database would slowly rot until no node passed `IsGood()` (see `db.h`).
 //
 // Announcing a version that is higher than a peer's own is harmless: nodes only
 // enforce minimum versions, and both sides then talk at the lower of the two

@@ -24,7 +24,11 @@
 // longer marking such peers as "good" (see `IsGood()` below) — they
 // will still be crawled (so we benefit from any addr gossip they may
 // still know) but will never be returned in DNS answers.
-#define MIN_CUSTOMIZED_HALVING_PEER_PROTO_VERSION 70018
+//
+// 70019 is the version of the Rincoin Community Core 1.2 line and its floor
+// since 1.2.1. The floor of 1.2.0 was 70018, which the 1.1.0 releases also
+// announce.
+#define MIN_CUSTOMIZED_HALVING_PEER_PROTO_VERSION 70019
 
 extern int nMinimumHeight;
 // --preferversion: when non-zero, DNS answers are filled from good nodes that
@@ -150,7 +154,7 @@ public:
     // Customized halving cutoff (mirrors Rincoin Core's
     // MIN_CUSTOMIZED_HALVING_PEER_PROTO_VERSION enforcement). Once the
     // seeder has observed any peer at or past the activation height,
-    // peers still announcing a pre-upgrade protocol version (< 70018)
+    // peers still announcing a pre-upgrade protocol version (< 70019)
     // are demoted to "not good" and stop appearing in DNS answers.
     // We deliberately do *not* ban them: an honest operator who later
     // upgrades will be re-listed by the next crawl cycle without

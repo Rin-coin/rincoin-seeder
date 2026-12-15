@@ -88,7 +88,7 @@ public:
                               "                Height of the subsidy transition on the network being\n"
                               "                crawled. Once the seeder has observed any peer reporting\n"
                               "                a tip at or beyond this height, peers still announcing\n"
-                              "                protocol < 70018 will be marked not-good and stop\n"
+                              "                protocol < 70019 will be marked not-good and stop\n"
                               "                appearing in DNS answers (mirrors the peer protocol floor\n"
                               "                that Rincoin Community Core enforces from that height).\n"
                               "                Defaults: mainnet 840000, testnet 8400.\n"
@@ -763,9 +763,9 @@ int main(int argc, char **argv) {
     printf("Preferring nodes with protocol version >= %i in DNS answers (none are excluded)\n", nPreferVersion);
   }
   if (nCustomizedHalvingHeight > 0) {
-    printf("Customized halving cutoff: %i (peers with proto<70018 will be"
+    printf("Customized halving cutoff: %i (peers with proto<%i will be"
            " demoted once any crawled peer reports a tip >= this height)\n",
-           nCustomizedHalvingHeight);
+           nCustomizedHalvingHeight, MIN_CUSTOMIZED_HALVING_PEER_PROTO_VERSION);
   } else {
     printf("Customized halving cutoff: disabled\n");
   }
