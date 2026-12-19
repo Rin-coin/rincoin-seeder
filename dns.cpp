@@ -1,3 +1,10 @@
+// Copyright (c) 2024-2026 The Rincoin developers
+// Originally derived from bitcoin-seeder by Pieter Wuille (sipa).
+// Distributed under the MIT/X11 software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
+#if defined(__APPLE__)
+# define __APPLE_USE_RFC_3542
+#endif
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,26 +18,28 @@
 #include <time.h>
 #include <ctype.h>
 #include <unistd.h>
+#include <errno.h>
+#include <pthread.h>
 
 #include "dns.h"
 
 #define BUFLEN 512
 
-#if defined(IP_RECVDSTADDR)
-# define DSTADDR_SOCKOPT IP_RECVDSTADDR
-# define DSTADDR_DATASIZE (CMSG_SPACE(sizeof(struct in6_addr)))
-# define dstaddr(x) (CMSG_DATA(x))
+// The socket is IPv6 (IPv4 arrives as ::ffff:a.b.c.d), so the
+// destination address of each query comes as an IPV6_PKTINFO control
+// message. RFC 3542 systems enable it with IPV6_RECVPKTINFO; older
+// RFC 2292 systems use IPV6_PKTINFO for both.
+#if defined(IPV6_RECVPKTINFO)
+# define RECVPKTINFO_SOCKOPT IPV6_RECVPKTINFO
 #elif defined(IPV6_PKTINFO)
-# define DSTADDR_SOCKOPT IPV6_PKTINFO
-# define DSTADDR_DATASIZE (CMSG_SPACE(sizeof(struct in6_pktinfo)))
-# define dstaddr(x) (&(((struct in6_pktinfo *)(CMSG_DATA(x)))->ipi6_addr))
+# define RECVPKTINFO_SOCKOPT IPV6_PKTINFO
 #else
 # error "can't determine socket option"
 #endif
 
 union control_data {
   struct cmsghdr cmsg;
-  unsigned char data[DSTADDR_DATASIZE];
+  unsigned char data[CMSG_SPACE(sizeof(struct in6_pktinfo))];
 };
 
 typedef enum {
@@ -256,8 +265,11 @@ int static write_record_soa(unsigned char** outpos, const unsigned char *outend,
 }
 
 static ssize_t set_error(unsigned char* outbuf, int error) {
+  // Error replies are responses too: set QR, or resolvers and dig see a
+  // malformed packet instead of the rcode below.
+  outbuf[2] |= 128;
   // set error
-  outbuf[3] |= error & 0xF;
+  outbuf[3] = (outbuf[3] & ~15) | (error & 0xF);
   // set counts
   outbuf[4] = 0;  outbuf[5] = 0;
   outbuf[6] = 0;  outbuf[7] = 0;
@@ -273,33 +285,56 @@ ssize_t static dnshandle(dns_opt_t *opt, const unsigned char *inbuf, size_t insi
   // copy id
   outbuf[0] = inbuf[0];
   outbuf[1] = inbuf[1];
-  // copy flags;
-  outbuf[2] = inbuf[2];
-  outbuf[3] = inbuf[3];
-  // clear error
-  outbuf[3] &= ~15;
-  // check qr
-  if (inbuf[2] & 128) return set_error(outbuf, 1); /* printf("Got response?\n"); */
+  // copy flags: only OPCODE and RD (byte 2) and CD (byte 3) are echoed
+  // back (RFC 1035, RFC 6840 5.9). QR / AA are set below, TC, RA, Z, AD
+  // and the rcode never come from the query; an echoed AD bit would claim
+  // DNSSEC-validated data, which this server never provides.
+  outbuf[2] = inbuf[2] & (120 | 1);
+  outbuf[3] = inbuf[3] & 16;
+  // check qr: never answer a response, so that two servers cannot bounce
+  // error replies off each other (or a spoofed source) forever
+  if (inbuf[2] & 128) { opt->nRefusedFormat++; return -1; } /* printf("Got response?\n"); */
   // check opcode
-  if (((inbuf[2] & 120) >> 3) != 0) return set_error(outbuf, 1); /* printf("Opcode nonzero?\n"); */
-  // unset TC
-  outbuf[2] &= ~2;
-  // unset RA
-  outbuf[3] &= ~128;
+  if (((inbuf[2] & 120) >> 3) != 0) { opt->nRefusedFormat++; return set_error(outbuf, 1); } /* printf("Opcode nonzero?\n"); */
   // check questions
   int nquestion = (inbuf[4] << 8) + inbuf[5];
-  if (nquestion == 0) return set_error(outbuf, 0); /* printf("No questions?\n"); */
-  if (nquestion > 1) return set_error(outbuf, 4); /* printf("Multiple questions %i?\n", nquestion); */
+  if (nquestion == 0) { opt->nRefusedFormat++; return set_error(outbuf, 0); } /* printf("No questions?\n"); */
+  if (nquestion > 1) { opt->nRefusedFormat++; return set_error(outbuf, 4); } /* printf("Multiple questions %i?\n", nquestion); */
   const unsigned char *inpos = inbuf + 12;
   const unsigned char *inend = inbuf + insize;
   char name[256];
   int offset = inpos - inbuf;
   int ret = parse_name(&inpos, inend, inbuf, name, 256);
-  if (ret == -1) return set_error(outbuf, 1);
-  if (ret == -2) return set_error(outbuf, 5);
-  int namel = strlen(name), hostl = strlen(opt->host);
-  if (strcasecmp(name, opt->host) && (namel<hostl+2 || name[namel-hostl-1]!='.' || strcasecmp(name+namel-hostl,opt->host))) return set_error(outbuf, 5);
-  if (inend - inpos < 4) return set_error(outbuf, 1);
+  if (ret == -1) { opt->nRefusedFormat++; return set_error(outbuf, 1); }
+  if (ret == -2) { opt->nRefusedFormat++; return set_error(outbuf, 5); }
+
+  // Multi-zone match: walk every configured zone and pick the first one
+  // whose `host` is either equal to the queried name or is a suffix of it
+  // (separated by a '.'). The matched zone's NS / mbox values are then
+  // used when building SOA / NS records below.
+  //
+  // Filter queries of the form `xHHHH.<host>` are accepted here too —
+  // GetIPList() in main.cpp will validate the hex flags against the
+  // whitelist when generating A / AAAA answers.
+  const dns_zone_t *zone = NULL;
+  int namel = strlen(name);
+  for (size_t z = 0; z < opt->zones.size(); ++z) {
+    const std::string &h = opt->zones[z].host;
+    int hostl = (int)h.size();
+    if (strcasecmp(name, h.c_str()) == 0 ||
+        (namel >= hostl + 2 && name[namel - hostl - 1] == '.' &&
+         strcasecmp(name + namel - hostl, h.c_str()) == 0)) {
+      zone = &opt->zones[z];
+      break;
+    }
+  }
+  if (!zone) { opt->nRefusedNoZone++; return set_error(outbuf, 5); }
+  // RFC 1035 SOA MNAME can only carry a single name. We standardise on
+  // the first NS in the list as the primary master; the remaining NS
+  // entries are emitted alongside it in the NS RRset for HA setups.
+  const char *ns_host = zone->ns.empty() ? "" : zone->ns[0].c_str();
+  const char *mbox    = zone->mbox.c_str();
+  if (inend - inpos < 4) { opt->nRefusedFormat++; return set_error(outbuf, 1); }
   // copy question to output
   memcpy(outbuf+12, inbuf+12, inpos+4 - (inbuf+12));
   // set counts
@@ -324,13 +359,19 @@ ssize_t static dnshandle(dns_opt_t *opt, const unsigned char *inbuf, size_t insi
   int max_auth_size = 0;
   
   if (!((typ == TYPE_NS || typ == QTYPE_ANY) && (cls == CLASS_IN || cls == QCLASS_ANY))) {
-    // authority section will be necessary, either NS or SOA
+    // Authority section will be necessary, either NS-set or SOA. We must
+    // reserve room for *every* NS record, not just one, so that an HA
+    // zone with several NS entries doesn't get its A/AAAA answer
+    // truncated by an underestimate here.
     unsigned char *newpos = outpos;
-    write_record_ns(&newpos, outend, "", offset, CLASS_IN, 0, opt->ns);
+    for (size_t i = 0; i < zone->ns.size(); ++i) {
+      if (write_record_ns(&newpos, outend, "", offset, CLASS_IN, 0, zone->ns[i].c_str()) != 0)
+        break;
+    }
     max_auth_size = newpos - outpos;
 
     newpos = outpos;
-    write_record_soa(&newpos, outend, "", offset, CLASS_IN, opt->nsttl, opt->ns, opt->mbox, time(NULL), 604800, 86400, 2592000, 604800);
+    write_record_soa(&newpos, outend, "", offset, CLASS_IN, opt->nsttl, ns_host, mbox, time(NULL), 604800, 86400, 2592000, 604800);
     if (max_auth_size < newpos - outpos)
         max_auth_size = newpos - outpos;
 //    printf("Authority section will claim %i bytes max\n", max_auth_size);
@@ -340,16 +381,19 @@ ssize_t static dnshandle(dns_opt_t *opt, const unsigned char *inbuf, size_t insi
 
   int have_ns = 0;
 
-  // NS records
+  // NS records — one RR per configured NS hostname.
   if ((typ == TYPE_NS || typ == QTYPE_ANY) && (cls == CLASS_IN || cls == QCLASS_ANY)) {
-    int ret2 = write_record_ns(&outpos, outend - max_auth_size, "", offset, CLASS_IN, opt->nsttl, opt->ns);
-//    printf("wrote NS record: %i\n", ret2);
-    if (!ret2) { outbuf[7]++; have_ns++; }
+    for (size_t i = 0; i < zone->ns.size(); ++i) {
+      int ret2 = write_record_ns(&outpos, outend - max_auth_size, "", offset, CLASS_IN, opt->nsttl, zone->ns[i].c_str());
+      if (ret2) break; // out of space — stop, what we already wrote stays
+      outbuf[7]++;
+      have_ns++;
+    }
   }
 
   // SOA records
-  if ((typ == TYPE_SOA || typ == QTYPE_ANY) && (cls == CLASS_IN || cls == QCLASS_ANY) && opt->mbox) {
-    int ret2 = write_record_soa(&outpos, outend - max_auth_size, "", offset, CLASS_IN, opt->nsttl, opt->ns, opt->mbox, time(NULL), 604800, 86400, 2592000, 604800);
+  if ((typ == TYPE_SOA || typ == QTYPE_ANY) && (cls == CLASS_IN || cls == QCLASS_ANY) && !zone->mbox.empty()) {
+    int ret2 = write_record_soa(&outpos, outend - max_auth_size, "", offset, CLASS_IN, opt->nsttl, ns_host, mbox, time(NULL), 604800, 86400, 2592000, 604800);
 //    printf("wrote SOA record: %i\n", ret2);
     if (!ret2) { outbuf[7]++; }
   }
@@ -376,9 +420,11 @@ ssize_t static dnshandle(dns_opt_t *opt, const unsigned char *inbuf, size_t insi
   
   // Authority section
   if (!have_ns && outbuf[7]) {
-    int ret2 = write_record_ns(&outpos, outend, "", offset, CLASS_IN, opt->nsttl, opt->ns);
-//    printf("wrote NS record: %i\n", ret2);
-    if (!ret2) {
+    // Emit the full NS RRset so resolvers performing HA failover learn
+    // about every nameserver, not just ns[0].
+    for (size_t i = 0; i < zone->ns.size(); ++i) {
+      int ret2 = write_record_ns(&outpos, outend, "", offset, CLASS_IN, opt->nsttl, zone->ns[i].c_str());
+      if (ret2) break;
       outbuf[9]++;
     }
   }
@@ -387,49 +433,110 @@ ssize_t static dnshandle(dns_opt_t *opt, const unsigned char *inbuf, size_t insi
     // response. If we replied with NS above we'd create a bad horizontal
     // referral loop, as the NS response indicates where the resolver should
     // try next.
-    int ret2 = write_record_soa(&outpos, outend, "", offset, CLASS_IN, opt->nsttl, opt->ns, opt->mbox, time(NULL), 604800, 86400, 2592000, 604800);
+    int ret2 = write_record_soa(&outpos, outend, "", offset, CLASS_IN, opt->nsttl, ns_host, mbox, time(NULL), 604800, 86400, 2592000, 604800);
 //    printf("wrote SOA record: %i\n", ret2);
     if (!ret2) { outbuf[9]++; }
   }
   
   // set AA
   outbuf[2] |= 4;
-  
+
+  // Update statistics: count this query as "answered" if we managed to
+  // include at least one record (in either the answer or the authority
+  // section). Plain NXDOMAIN-style replies with only the SOA in the
+  // authority section also count as answered — what we don't count are
+  // FORMERR / REFUSED replies (those bumped a Refused* counter above).
+  if (outbuf[7] || outbuf[9]) opt->nAnswered++;
+
   return outpos - outbuf;
 }
 
-static int listenSocket = -1;
+// One UDP socket per listen address: -a may be repeated, and every
+// address gets a socket of its own. The DNS threads that serve the same
+// address share its socket.
+struct listen_socket_t {
+  struct in6_addr addr;
+  int port;
+  int fd;
+};
+static std::vector<listen_socket_t> listenSockets;
+static pthread_mutex_t listenSocketLock = PTHREAD_MUTEX_INITIALIZER;
+
+// Opens and binds the UDP socket for opt->addr and returns it in
+// *sockOut. Every thread calls this; the first one for an address
+// creates the socket under the lock and the others reuse it. Without
+// the lock, threads starting together could each create a socket for
+// the same address, and all but one bind would fail. On failure the
+// socket is closed again and nothing is remembered, so each thread
+// reports the error instead of waiting forever.
+static int open_listen_socket(const dns_opt_t *opt, int *sockOut) {
+  int ret = 0;
+  int sock = -1;
+  int sockopt = 1;
+  struct sockaddr_in6 si_me;
+  memset((char *) &si_me, 0, sizeof(si_me));
+  si_me.sin6_family = AF_INET6;
+  si_me.sin6_port = htons(opt->port);
+  pthread_mutex_lock(&listenSocketLock);
+  // A mistyped -a used to leave the address zeroed, so the seeder
+  // silently listened on every address instead.
+  if (inet_pton(AF_INET6, opt->addr, &si_me.sin6_addr) != 1) {
+    fprintf(stderr, "ERROR: invalid listen address %s\n", opt->addr);
+    ret = -2;
+    goto out;
+  }
+  for (size_t i = 0; i < listenSockets.size(); ++i) {
+    if (listenSockets[i].port == opt->port &&
+        memcmp(&listenSockets[i].addr, &si_me.sin6_addr, sizeof(si_me.sin6_addr)) == 0) {
+      *sockOut = listenSockets[i].fd;
+      goto out;
+    }
+  }
+  sock = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+  if (sock == -1) {
+    fprintf(stderr, "ERROR: cannot create UDP socket: %s\n", strerror(errno));
+    ret = -1;
+    goto out;
+  }
+  if (setsockopt(sock, IPPROTO_IPV6, RECVPKTINFO_SOCKOPT, &sockopt, sizeof sockopt) == -1)
+    fprintf(stderr, "WARNING: cannot enable IPV6_RECVPKTINFO (%s); on a host with several"
+                    " addresses, replies may leave from a different address than the query"
+                    " was sent to\n", strerror(errno));
+  if (bind(sock, (struct sockaddr*)&si_me, sizeof(si_me))==-1) {
+    // Make this loud. Pre-existing code returned -2 silently, which
+    // meant a failed bind (typically EACCES on port < 1024 when
+    // running as a non-root user without CAP_NET_BIND_SERVICE, or
+    // EADDRINUSE if systemd-resolved or another resolver is already
+    // bound) caused all DNS threads to exit while the rest of the
+    // process happily kept running, masking the fault. We now log
+    // strerror() so the journal makes the cause obvious.
+    fprintf(stderr, "ERROR: bind UDP %s:%d failed: %s\n",
+            opt->addr, opt->port, strerror(errno));
+    close(sock);
+    ret = -2;
+    goto out;
+  }
+  {
+    listen_socket_t ls;
+    ls.addr = si_me.sin6_addr;
+    ls.port = opt->port;
+    ls.fd = sock;
+    listenSockets.push_back(ls);
+  }
+  *sockOut = sock;
+out:
+  fflush(stderr);
+  pthread_mutex_unlock(&listenSocketLock);
+  return ret;
+}
 
 int dnsserver(dns_opt_t *opt) {
   struct sockaddr_in6 si_other;
-  int senderSocket = -1;
-  senderSocket = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
-  if (senderSocket == -1) 
-    return -3;
+  int listenSocket = -1;
+  int ret = open_listen_socket(opt, &listenSocket);
+  if (ret != 0)
+    return ret;
 
-  int replySocket;
-  if (listenSocket == -1) {
-    struct sockaddr_in6 si_me;
-    if ((listenSocket=socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP))==-1) {
-      listenSocket = -1;
-      return -1;
-    }
-    replySocket = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
-    if (replySocket == -1)
-    {
-      close(listenSocket);
-      return -1;
-    }
-    int sockopt = 1;
-    setsockopt(listenSocket, IPPROTO_IPV6, DSTADDR_SOCKOPT, &sockopt, sizeof sockopt);
-    memset((char *) &si_me, 0, sizeof(si_me));
-    si_me.sin6_family = AF_INET6;
-    si_me.sin6_port = htons(opt->port);
-    inet_pton(AF_INET6, opt->addr, &si_me.sin6_addr);
-    if (bind(listenSocket, (struct sockaddr*)&si_me, sizeof(si_me))==-1)
-      return -2;
-  }
-  
   unsigned char inbuf[BUFLEN], outbuf[BUFLEN];
   struct iovec iov[1] = {
     {
@@ -438,16 +545,18 @@ int dnsserver(dns_opt_t *opt) {
     },
   };
   union control_data cmsg;
-  struct msghdr msg = {
-    .msg_name = &si_other,
-    .msg_namelen = sizeof(si_other),
-    .msg_iov = iov,
-    .msg_iovlen = 1,
-    .msg_control = &cmsg,
-    .msg_controllen = sizeof(cmsg),
-  };
+  struct msghdr msg;
   for (; 1; ++(opt->nRequests))
   {
+    // recvmsg() shrinks msg_namelen / msg_controllen to what it filled
+    // in, so they are reset for every datagram.
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = &si_other;
+    msg.msg_namelen = sizeof(si_other);
+    msg.msg_iov = iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = &cmsg;
+    msg.msg_controllen = sizeof(cmsg);
     ssize_t insize = recvmsg(listenSocket, &msg, 0);
 //    unsigned char *addr = (unsigned char*)&si_other.sin_addr.s_addr;
 //    printf("DNS: Request %llu from %i.%i.%i.%i:%i of %i bytes\n", (unsigned long long)(opt->nRequests), addr[0], addr[1], addr[2], addr[3], ntohs(si_other.sin_port), (int)insize);
@@ -458,21 +567,48 @@ int dnsserver(dns_opt_t *opt) {
     if (ret <= 0)
       continue;
 
-    bool handled = false;
+    // Reply from the address the query was sent to. On a host with
+    // several addresses the kernel would otherwise pick the source by
+    // route, and resolvers drop a reply from an unexpected address. The
+    // old loop looked for an IPPROTO_IP control message, which an IPv6
+    // socket never gets, so it always took the sendto() path.
+    struct in6_pktinfo pktinfo;
+    bool have_pktinfo = false;
     for (struct cmsghdr*hdr = CMSG_FIRSTHDR(&msg); hdr; hdr = CMSG_NXTHDR(&msg, hdr))
     {
-      if (hdr->cmsg_level == IPPROTO_IP && hdr->cmsg_type == DSTADDR_SOCKOPT)
+      if (hdr->cmsg_level == IPPROTO_IPV6 && hdr->cmsg_type == IPV6_PKTINFO)
       {
-        msg.msg_iov[0].iov_base = outbuf;
-        msg.msg_iov[0].iov_len = ret;
-        sendmsg(listenSocket, &msg, 0);
-        msg.msg_iov[0].iov_base = inbuf;
-        msg.msg_iov[0].iov_len = sizeof(inbuf);
-        handled = true;
+        memcpy(&pktinfo, CMSG_DATA(hdr), sizeof(pktinfo));
+        have_pktinfo = true;
+        break;
       }
     }
-    if (!handled)
-      sendto(listenSocket, outbuf, ret, 0, (struct sockaddr*)&si_other, sizeof(si_other));
+    bool sent = false;
+    if (have_pktinfo)
+    {
+      // Only the source address is pinned; the outgoing interface is
+      // left to routing.
+      pktinfo.ipi6_ifindex = 0;
+      struct iovec reply_iov = { outbuf, (size_t)ret };
+      union control_data reply_cmsg;
+      memset(&reply_cmsg, 0, sizeof(reply_cmsg));
+      struct msghdr reply;
+      memset(&reply, 0, sizeof(reply));
+      reply.msg_name = &si_other;
+      reply.msg_namelen = msg.msg_namelen;
+      reply.msg_iov = &reply_iov;
+      reply.msg_iovlen = 1;
+      reply.msg_control = &reply_cmsg;
+      reply.msg_controllen = sizeof(reply_cmsg);
+      struct cmsghdr *hdr = CMSG_FIRSTHDR(&reply);
+      hdr->cmsg_level = IPPROTO_IPV6;
+      hdr->cmsg_type = IPV6_PKTINFO;
+      hdr->cmsg_len = CMSG_LEN(sizeof(pktinfo));
+      memcpy(CMSG_DATA(hdr), &pktinfo, sizeof(pktinfo));
+      sent = sendmsg(listenSocket, &reply, 0) == ret;
+    }
+    if (!sent)
+      sendto(listenSocket, outbuf, ret, 0, (struct sockaddr*)&si_other, msg.msg_namelen);
   }
   return 0;
 }

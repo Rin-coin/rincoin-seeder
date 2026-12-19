@@ -1,7 +1,8 @@
+// Copyright (c) 2024-2026 The Rincoin developers
 // Copyright (c) 2009-2010 Satoshi Nakamoto
 // Copyright (c) 2011 The Bitcoin developers
 // Distributed under the MIT/X11 software license, see the accompanying
-// file license.txt or http://www.opensource.org/licenses/mit-license.php.
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #ifndef __cplusplus
 # error This header can only be compiled as C++.
@@ -66,6 +67,8 @@ enum
     NODE_COMPACT_FILTERS = (1 << 6),
     NODE_NETWORK_LIMITED = (1 << 10),
     NODE_P2P_V2 = (1 << 11),
+    NODE_MWEB_LIGHT_CLIENT = (1 << 23),
+    NODE_MWEB = (1 << 24),
 };
 
 class CAddress : public CService

@@ -1,3 +1,7 @@
+// Copyright (c) 2024-2026 The Rincoin developers
+// Originally derived from bitcoin-seeder by Pieter Wuille (sipa).
+// Distributed under the MIT/X11 software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
 #include <algorithm>
 
 #define __STDC_FORMAT_MACROS
@@ -9,7 +13,7 @@
 #include <getopt.h>
 #include <atomic>
 
-#include "bitcoin.h"
+#include "rincoin.h"
 #include "db.h"
 
 using namespace std;
@@ -22,35 +26,66 @@ public:
   int nPort;
   int nP2Port;
   int nMinimumHeight;
+  // Activation height of the customized halving on the network being
+  // crawled. -1 means "use the per-network default" (mainnet 840000,
+  // testnet 4200, regtest 600 — picked at parse time once we know
+  // whether --testnet was passed). 0 disables the cutoff entirely.
+  // Anything > 0 is taken as an explicit override from
+  // --customizedhalvingheight. See db.h::IsCustomizedHalvingEnforced().
+  int nCustomizedHalvingHeightOpt;
+  // --preferversion: 0 (default) = off. See CAddrDb::GetIPs_().
+  int nPreferVersionOpt;
   int nDnsThreads;
   int fUseTestNet;
   int fWipeBan;
   int fWipeIgnore;
-  const char *mbox;
-  const char *ns;
-  const char *host;
+  // Multi-zone configuration. The seeder can be authoritative for several
+  // FQDNs at once (e.g. seed.rincoin.tech, seed.second.domain.org,
+  // seed.otherdomain.net)
+  // through the single privileged UDP/53 socket. The three vectors below
+  // are kept index-aligned: zoneHosts[i] is served with zoneNs[i] / zoneMbox[i].
+  // Populated from the -h / -n / -m options (each may be repeated).
+  // zoneNs[i] is itself a comma-separated list of NS hostnames so that a
+  // single zone can advertise multiple nameservers (HA). The first entry
+  // becomes the SOA MNAME; all entries are emitted as NS RRs.
+  std::vector<std::string> zoneHosts;
+  std::vector<std::vector<std::string>> zoneNs;
+  std::vector<std::string> zoneMbox;
   const char *tor;
-  const char *ip_addr;
+  // Listen addresses in the form dns.cpp binds: IPv6 text, with IPv4
+  // written as ::FFFF:a.b.c.d. Filled from -a, which may be repeated;
+  // every address gets a UDP socket of its own. Without -a it holds the
+  // single wildcard "::".
+  std::vector<std::string> vListenAddrs;
   const char *ipv4_proxy;
   const char *ipv6_proxy;
   const char *magic;
   std::vector<string> vSeeds;
   std::set<uint64_t> filter_whitelist;
 
-  CDnsSeedOpts() : nThreads(96), nDnsThreads(4), ip_addr("::"), nPort(53), nP2Port(0), nMinimumHeight(0), mbox(NULL), ns(NULL), host(NULL), tor(NULL), fUseTestNet(false), fWipeBan(false), fWipeIgnore(false), ipv4_proxy(NULL), ipv6_proxy(NULL), magic(NULL) {}
+  CDnsSeedOpts() : nThreads(96), nDnsThreads(4), nPort(53), nP2Port(0), nMinimumHeight(0), nCustomizedHalvingHeightOpt(-1), nPreferVersionOpt(0), tor(NULL), fUseTestNet(false), fWipeBan(false), fWipeIgnore(false), ipv4_proxy(NULL), ipv6_proxy(NULL), magic(NULL) {}
 
   void ParseCommandLine(int argc, char **argv) {
-    static const char *help = "Bitcoin-seeder\n"
-                              "Usage: %s -h <host> -n <ns> [-m <mbox>] [-t <threads>] [-p <port>]\n"
+    static const char *help = "Rincoin community seeder\n"
+                              "Usage: %s -h <host> -n <ns> -m <mbox> [-h <host2> -n <ns2> -m <mbox2> ...] [-t <threads>] [-p <port>]\n"
                               "\n"
                               "Options:\n"
-                              "-s <seed>       Seed node to collect peers from (replaces default)\n"
-                              "-h <host>       Hostname of the DNS seed\n"
-                              "-n <ns>         Hostname of the nameserver\n"
-                              "-m <mbox>       E-Mail address reported in SOA records\n"
+                              "-s <seed>       Seed node to collect peers from (replaces default; may repeat)\n"
+                              "-h <host>       Hostname of the DNS seed (FQDN). Repeat -h together with -n / -m\n"
+                              "                to serve more than one zone from a single process. The N-th -h\n"
+                              "                pairs with the N-th -n and the N-th -m, so the order matters.\n"
+                              "-n <ns>         Hostname of the nameserver returned in NS / SOA records.\n"
+                              "                Must be supplied once per -h. Pass a comma-separated list\n"
+                              "                (e.g. ns1.example.com,ns2.example.com) to advertise more\n"
+                              "                than one NS record for the same zone (HA setups). The\n"
+                              "                first entry is used as the SOA MNAME.\n"
+                              "-m <mbox>       E-Mail address reported in SOA records (replace '@' with '.').\n"
+                              "                Must be supplied once per -h.\n"
                               "-t <threads>    Number of crawlers to run in parallel (default 96)\n"
-                              "-d <threads>    Number of DNS server threads (default 4)\n"
-                              "-a <address>    Address to listen on (default ::)\n"
+                              "-d <threads>    Number of DNS server threads per listen address (default 4)\n"
+                              "-a <address>    Address to listen on (default ::). Repeat -a to listen on\n"
+                              "                several addresses; each one gets its own socket, e.g.\n"
+                              "                -a 192.0.2.10 -a 2001:db8::10\n"
                               "-p <port>       UDP port to listen on (default 53)\n"
                               "-o <ip:port>    Tor proxy IP/Port\n"
                               "-i <ip:port>    IPV4 SOCKS5 proxy IP/Port\n"
@@ -59,10 +94,29 @@ public:
                               "--p2port <port> P2P port to connect to\n"
                               "--magic <hex>   Magic string/network prefix\n"
                               "--minheight <n> Minimum height of block chain\n"
+                              "--customizedhalvingheight <n>\n"
+                              "                Height of the subsidy transition on the network being\n"
+                              "                crawled. Once the seeder has observed any peer reporting\n"
+                              "                a tip at or beyond this height, peers still announcing\n"
+                              "                protocol < 70019 will be marked not-good and stop\n"
+                              "                appearing in DNS answers (mirrors the peer protocol floor\n"
+                              "                that Rincoin Community Core enforces from that height).\n"
+                              "                Defaults: mainnet 840000, testnet 8400.\n"
+                              "                Pass 0 to disable the cutoff entirely.\n"
+                              "--preferversion <n>\n"
+                              "                Off by default. With a protocol version <n>, DNS answers\n"
+                              "                are filled from good nodes announcing at least that\n"
+                              "                version first, and from the other good nodes only when\n"
+                              "                there are not enough of those. No node is excluded.\n"
                               "--testnet       Use testnet\n"
                               "--wipeban       Wipe list of banned nodes\n"
                               "--wipeignore    Wipe list of ignored nodes\n"
                               "-?, --help      Show this text\n"
+                              "\n"
+                              "Multi-zone example:\n"
+                              "  %s -h seed.rincoin.tech       -n ns.example.com -m admin.example.com \\\n"
+                              "     -h seed.second.domain.org -n ns.example.com -m admin.example.com \\\n"
+                              "     -h seed.otherdomain.net   -n ns.example.com -m admin.example.com\n"
                               "\n";
     bool showHelp = false;
 
@@ -83,10 +137,14 @@ public:
         {"p2port", required_argument, 0, 'b'},
         {"magic", required_argument, 0, 'q'},
         {"minheight", required_argument, 0, 'x'},
+        // Long-only options use values >= 256 so they never collide with
+        // the short-option char range used by getopt_long().
+        {"customizedhalvingheight", required_argument, 0, 256},
+        {"preferversion", required_argument, 0, 257},
         {"testnet", no_argument, &fUseTestNet, 1},
         {"wipeban", no_argument, &fWipeBan, 1},
-        {"wipeignore", no_argument, &fWipeBan, 1},
-        {"help", no_argument, 0, 'h'},
+        {"wipeignore", no_argument, &fWipeIgnore, 1},
+        {"help", no_argument, 0, '?'},
         {0, 0, 0, 0}
       };
       int option_index = 0;
@@ -99,17 +157,33 @@ public:
         }
 
         case 'h': {
-          host = optarg;
+          // Append a new zone host. The matching -n / -m must follow
+          // (any order, but each -h needs its own -n and -m for
+          // validation to pass below).
+          zoneHosts.emplace_back(optarg);
           break;
         }
-        
+
         case 'm': {
-          mbox = optarg;
+          zoneMbox.emplace_back(optarg);
           break;
         }
-        
+
         case 'n': {
-          ns = optarg;
+          // Split comma-separated list. Empty fragments and whitespace
+          // are skipped so that trailing commas / accidental spaces
+          // don't produce bogus NS entries.
+          std::vector<std::string> nslist;
+          const char *p = optarg;
+          while (*p) {
+            while (*p == ' ' || *p == '\t' || *p == ',') p++;
+            const char *start = p;
+            while (*p && *p != ',') p++;
+            const char *end = p;
+            while (end > start && (end[-1] == ' ' || end[-1] == '\t')) end--;
+            if (end > start) nslist.emplace_back(start, end - start);
+          }
+          zoneNs.emplace_back(std::move(nslist));
           break;
         }
         
@@ -126,14 +200,23 @@ public:
         }
 
         case 'a': {
-          if (strchr(optarg, ':')==NULL) {
-            char* ip4_addr = (char*) malloc(strlen(optarg)+8);
-            strcpy(ip4_addr, "::FFFF:");
-            strcat(ip4_addr, optarg);
-            ip_addr = ip4_addr;
-          } else {
-            ip_addr = optarg;
+          // May be repeated. An address given twice (in any spelling)
+          // is kept once; one that does not parse is kept as typed, so
+          // that the DNS threads report it.
+          std::string a = strchr(optarg, ':')==NULL ? std::string("::FFFF:") + optarg : std::string(optarg);
+          struct in6_addr parsed;
+          bool fDuplicate = false;
+          if (inet_pton(AF_INET6, a.c_str(), &parsed) == 1) {
+            for (size_t i = 0; i < vListenAddrs.size(); ++i) {
+              struct in6_addr other;
+              if (inet_pton(AF_INET6, vListenAddrs[i].c_str(), &other) == 1 &&
+                  memcmp(&parsed, &other, sizeof(parsed)) == 0) {
+                fDuplicate = true;
+                break;
+              }
+            }
           }
+          if (!fDuplicate) vListenAddrs.push_back(a);
           break;
         }
 
@@ -198,12 +281,36 @@ public:
           break;
         }
 
+        case 256: {
+          // --customizedhalvingheight. Accept 0 (explicitly disable) and
+          // any positive int up to INT_MAX. Negative values are silently
+          // ignored (treated as "keep the default").
+          char *end = NULL;
+          long n = strtol(optarg, &end, 10);
+          if (end != optarg && n >= 0 && n <= 0x7fffffff) {
+            nCustomizedHalvingHeightOpt = (int)n;
+          }
+          break;
+        }
+
+        case 257: {
+          // --preferversion. 0 keeps the feature off; anything else has to look
+          // like a protocol version.
+          char *end = NULL;
+          long n = strtol(optarg, &end, 10);
+          if (end != optarg && (n == 0 || (n >= 70000 && n <= 99999))) {
+            nPreferVersionOpt = (int)n;
+          }
+          break;
+        }
+
         case '?': {
           showHelp = true;
           break;
         }
       }
     }
+    if (vListenAddrs.empty()) vListenAddrs.push_back("::");
     if (filter_whitelist.empty()) {
         filter_whitelist.insert(NODE_NETWORK); // x1
         filter_whitelist.insert(NODE_NETWORK | NODE_BLOOM); // x5
@@ -219,9 +326,46 @@ public:
         filter_whitelist.insert(NODE_NETWORK_LIMITED | NODE_WITNESS | NODE_P2P_V2); // xc08
         filter_whitelist.insert(NODE_NETWORK_LIMITED | NODE_WITNESS | NODE_P2P_V2 | NODE_COMPACT_FILTERS); // xc48
         filter_whitelist.insert(NODE_NETWORK_LIMITED | NODE_WITNESS | NODE_BLOOM); // x40c
+        // MWEB variants — mirror every WITNESS combo above with NODE_MWEB added
+        filter_whitelist.insert(NODE_NETWORK | NODE_WITNESS | NODE_MWEB);                                        // x1000009
+        filter_whitelist.insert(NODE_NETWORK | NODE_WITNESS | NODE_MWEB | NODE_BLOOM);                            // x100000d
+        filter_whitelist.insert(NODE_NETWORK | NODE_WITNESS | NODE_MWEB | NODE_COMPACT_FILTERS);                  // x1000049
+        filter_whitelist.insert(NODE_NETWORK | NODE_WITNESS | NODE_MWEB | NODE_P2P_V2);                           // x1000809
+        filter_whitelist.insert(NODE_NETWORK | NODE_WITNESS | NODE_MWEB | NODE_P2P_V2 | NODE_COMPACT_FILTERS);    // x1000849
+        filter_whitelist.insert(NODE_NETWORK_LIMITED | NODE_WITNESS | NODE_MWEB);                                  // x1000408
+        filter_whitelist.insert(NODE_NETWORK_LIMITED | NODE_WITNESS | NODE_MWEB | NODE_BLOOM);                     // x100040c
+        filter_whitelist.insert(NODE_NETWORK_LIMITED | NODE_WITNESS | NODE_MWEB | NODE_COMPACT_FILTERS);           // x1000448
+        filter_whitelist.insert(NODE_NETWORK_LIMITED | NODE_WITNESS | NODE_MWEB | NODE_P2P_V2);                    // x1000c08
+        filter_whitelist.insert(NODE_NETWORK_LIMITED | NODE_WITNESS | NODE_MWEB | NODE_P2P_V2 | NODE_COMPACT_FILTERS); // x1000c48
+        // Rincoin Community Core asks for x1000009 (or x1000408 once synced); both are above.
     }
-    if (host != NULL && ns == NULL) showHelp = true;
-    if (showHelp) fprintf(stderr, help, argv[0]);
+    // Multi-zone validation: -h, -n, -m must each be supplied the same
+    // number of times. The N-th -h is paired with the N-th -n / -m. If
+    // any -h is given without a matching -n / -m (or vice versa) we
+    // print help and let main() bail out below when it notices the
+    // empty zone vector.
+    if (zoneHosts.size() != zoneNs.size() || zoneHosts.size() != zoneMbox.size()) {
+      fprintf(stderr, "Error: each -h must be matched by exactly one -n and one -m "
+                      "(got %zu host(s), %zu ns, %zu mbox).\n",
+              zoneHosts.size(), zoneNs.size(), zoneMbox.size());
+      showHelp = true;
+    }
+    // Each -n value, after comma-splitting, must yield at least one
+    // non-empty NS hostname. Catches typos like `-n ,` or `-n ""`
+    // before they reach the DNS thread.
+    for (size_t i = 0; i < zoneNs.size(); ++i) {
+      if (zoneNs[i].empty()) {
+        fprintf(stderr, "Error: -n for zone #%zu (%s) yielded no NS hostnames.\n",
+                i, i < zoneHosts.size() ? zoneHosts[i].c_str() : "?");
+        showHelp = true;
+      }
+    }
+    if (showHelp) {
+      // Print the help and stop. (The upstream seeder printed it and then started
+      // crawling anyway, which is not what anybody asking for help expects.)
+      fprintf(stderr, help, argv[0], argv[0]);
+      exit(1);
+    }
   }
 };
 
@@ -316,41 +460,91 @@ public:
     }
   }
 
-  CDnsThread(CDnsSeedOpts* opts, int idIn) : id(idIn) {
-    dns_opt.host = opts->host;
-    dns_opt.ns = opts->ns;
-    dns_opt.mbox = opts->mbox;
+  CDnsThread(CDnsSeedOpts* opts, int idIn, const char *addrIn) : id(idIn) {
+    // Build per-thread dns_opt_t. The zones vector is shared
+    // structurally (same content) between every DNS thread; each thread
+    // keeps its own copy so its statistics counters can be updated
+    // without locking.
+    dns_opt.zones.clear();
+    dns_opt.zones.reserve(opts->zoneHosts.size());
+    for (size_t i = 0; i < opts->zoneHosts.size(); ++i) {
+      dns_zone_t z;
+      z.host = opts->zoneHosts[i];
+      z.ns   = opts->zoneNs[i];
+      z.mbox = opts->zoneMbox[i];
+      dns_opt.zones.push_back(z);
+    }
     dns_opt.datattl = 3600;
     dns_opt.nsttl = 40000;
     dns_opt.cb = GetIPList;
-    dns_opt.addr = opts->ip_addr;
+    dns_opt.addr = addrIn;
     dns_opt.port = opts->nPort;
     dns_opt.nRequests = 0;
+    dns_opt.nAnswered = 0;
+    dns_opt.nRefusedNoZone = 0;
+    dns_opt.nRefusedBadFilter = 0;
+    dns_opt.nRefusedFormat = 0;
     dbQueries = 0;
     perflag.clear();
     filterWhitelist = opts->filter_whitelist;
   }
 
   void run() {
-    dnsserver(&dns_opt);
+    // dnsserver() runs forever in the normal case. Any return value
+    // means the thread is giving up, which historically went silent and
+    // looked indistinguishable from a healthy seeder. Make it loud so
+    // systemd / journald show the cause (typically a failed bind on
+    // privileged port 53 \u2014 see dns.cpp for the underlying message).
+    int rv = dnsserver(&dns_opt);
+    fprintf(stderr, "ERROR: DNS thread #%d exiting (dnsserver returned %d) \u2014"
+                    " no further DNS responses from this thread on %s port %d\n",
+            id, rv, dns_opt.addr, dns_opt.port);
+    fflush(stderr);
   }
 };
 
 extern "C" int GetIPList(void *data, char *requestedHostname, addr_t* addr, int max, int ipv4, int ipv6) {
   CDnsThread *thread = (CDnsThread*)data;
 
+  // Two accepted query name forms:
+  //   1) "<zone>"            — return random IPs from the global cache
+  //   2) "xHHHH.<zone>"      — return random IPs whose service flags
+  //                             equal the hex bitmask HHHH (must be
+  //                             whitelisted via -w / built-in defaults)
+  // In both cases <zone> must be one of the configured -h hosts. The
+  // suffix match is case insensitive. dnshandle() in dns.cpp has
+  // already verified the suffix matches *some* configured zone, but
+  // GetIPList re-validates because it also has to extract the prefix.
   uint64_t requestedFlags = 0;
   int hostlen = strlen(requestedHostname);
+  const char *suffix = requestedHostname; // pointer to "<zone>" portion
   if (hostlen > 1 && requestedHostname[0] == 'x' && requestedHostname[1] != '0') {
     char *pEnd;
     uint64_t flags = (uint64_t)strtoull(requestedHostname+1, &pEnd, 16);
-    if (*pEnd == '.' && pEnd <= requestedHostname+17 && std::find(thread->filterWhitelist.begin(), thread->filterWhitelist.end(), flags) != thread->filterWhitelist.end())
+    if (*pEnd == '.' && pEnd <= requestedHostname+17 &&
+        std::find(thread->filterWhitelist.begin(), thread->filterWhitelist.end(), flags) != thread->filterWhitelist.end()) {
       requestedFlags = flags;
-    else
+      suffix = pEnd + 1;
+    } else {
+      // Either the hex parse failed, the prefix overflowed 16 hex
+      // digits, or the requested service-flag combination is not in
+      // the whitelist. Bump the dedicated counter so monitoring can
+      // distinguish "scanner probing arbitrary flag combos" from
+      // "client asked for a zone we don't serve".
+      thread->dns_opt.nRefusedBadFilter++;
       return 0;
+    }
   }
-  else if (strcasecmp(requestedHostname, thread->dns_opt.host))
-    return 0;
+  // Validate the suffix against every configured zone.
+  bool matched = false;
+  for (size_t z = 0; z < thread->dns_opt.zones.size(); ++z) {
+    if (strcasecmp(suffix, thread->dns_opt.zones[z].host.c_str()) == 0) {
+      matched = true;
+      break;
+    }
+  }
+  if (!matched) return 0;
+
   thread->cacheHit(requestedFlags);
   auto& thisflag = thread->perflag[requestedFlags];
   unsigned int size = thisflag.cache.size();
@@ -454,18 +648,35 @@ extern "C" void* ThreadStats(void*) {
       printf("\x1b[2K\x1b[u");
     printf("\x1b[s");
     uint64_t requests = 0;
+    uint64_t answered = 0;
+    uint64_t refusedNoZone = 0;
+    uint64_t refusedBadFilter = 0;
+    uint64_t refusedFormat = 0;
     uint64_t queries = 0;
     for (unsigned int i=0; i<dnsThread.size(); i++) {
-      requests += dnsThread[i]->dns_opt.nRequests;
-      queries += dnsThread[i]->dbQueries;
+      requests         += dnsThread[i]->dns_opt.nRequests;
+      answered         += dnsThread[i]->dns_opt.nAnswered;
+      refusedNoZone    += dnsThread[i]->dns_opt.nRefusedNoZone;
+      refusedBadFilter += dnsThread[i]->dns_opt.nRefusedBadFilter;
+      refusedFormat    += dnsThread[i]->dns_opt.nRefusedFormat;
+      queries          += dnsThread[i]->dbQueries;
     }
-    printf("%s %i/%i available (%i tried in %is, %i new, %i active), %i banned; %llu DNS requests, %llu db queries", c, stats.nGood, stats.nAvail, stats.nTracked, stats.nAge, stats.nNew, stats.nAvail - stats.nTracked - stats.nNew, stats.nBanned, (unsigned long long)requests, (unsigned long long)queries);
+    printf("%s %i/%i available (%i tried in %is, %i new, %i active), %i banned; "
+           "DNS req=%llu ans=%llu refusedZone=%llu refusedFilter=%llu refusedFormat=%llu db=%llu",
+           c, stats.nGood, stats.nAvail, stats.nTracked, stats.nAge, stats.nNew,
+           stats.nAvail - stats.nTracked - stats.nNew, stats.nBanned,
+           (unsigned long long)requests,
+           (unsigned long long)answered,
+           (unsigned long long)refusedNoZone,
+           (unsigned long long)refusedBadFilter,
+           (unsigned long long)refusedFormat,
+           (unsigned long long)queries);
     Sleep(1000);
   } while(1);
   return nullptr;
 }
 
-static const string mainnet_seeds[] = {"seed.rin.so", ""};
+static const string mainnet_seeds[] = {"seed.rincoin.tech", ""};
 static const string testnet_seeds[] = {""};
 static const string *seeds = mainnet_seeds;
 static vector<string> vSeeds;
@@ -530,10 +741,11 @@ int main(int argc, char **argv) {
   bool fDNS = true;
   if (opts.fUseTestNet) {
       printf("Using testnet.\n");
-      pchMessageStart[0] = 0x0b;
-      pchMessageStart[1] = 0x11;
-      pchMessageStart[2] = 0x09;
-      pchMessageStart[3] = 0x07;
+      // Rincoin testnet message start: 'r' 'i' 'n' 't'
+      pchMessageStart[0] = 0x72;
+      pchMessageStart[1] = 0x69;
+      pchMessageStart[2] = 0x6e;
+      pchMessageStart[3] = 0x74;
       seeds = testnet_seeds;
       fTestNet = true;
   }
@@ -553,6 +765,30 @@ int main(int argc, char **argv) {
     printf("Using minimum height %i\n", opts.nMinimumHeight);
     nMinimumHeight = opts.nMinimumHeight;
   }
+  // Resolve the cutoff height once we know the network. The defaults mirror
+  // the transition height of Rincoin Community Core 1.2.0
+  // (`Consensus::Params::nS6bHeight` = 4 * nSubsidyHalvingInterval) from
+  // src/chainparams.cpp:
+  //   mainnet: 4 * 210000 = 840000
+  //   testnet: 4 *   2100 =   8400
+  // 0 explicitly disables the cutoff. -1 (the default opt value) means
+  // "use the per-network default".
+  if (opts.nCustomizedHalvingHeightOpt >= 0) {
+      nCustomizedHalvingHeight = opts.nCustomizedHalvingHeightOpt;
+  } else {
+      nCustomizedHalvingHeight = opts.fUseTestNet ? 8400 : 840000;
+  }
+  if (opts.nPreferVersionOpt > 0) {
+    nPreferVersion = opts.nPreferVersionOpt;
+    printf("Preferring nodes with protocol version >= %i in DNS answers (none are excluded)\n", nPreferVersion);
+  }
+  if (nCustomizedHalvingHeight > 0) {
+    printf("Customized halving cutoff: %i (peers with proto<%i will be"
+           " demoted once any crawled peer reports a tip >= this height)\n",
+           nCustomizedHalvingHeight, MIN_CUSTOMIZED_HALVING_PEER_PROTO_VERSION);
+  } else {
+    printf("Customized halving cutoff: disabled\n");
+  }
   if (!opts.vSeeds.empty()) {
     printf("Overriding DNS seeds\n");
     swap(opts.vSeeds, vSeeds);
@@ -561,18 +797,15 @@ int main(int argc, char **argv) {
       vSeeds.emplace_back(seeds[i]);
     }
   }
-  if (!opts.ns) {
-    printf("No nameserver set. Not starting DNS server.\n");
+  if (opts.zoneHosts.empty()) {
+    // No -h given at all → run as a pure crawler with no DNS server.
+    // Useful for warm-starting the database or for monitoring-only setups.
+    printf("No DNS zone configured (-h). Not starting DNS server.\n");
     fDNS = false;
   }
-  if (fDNS && !opts.host) {
-    fprintf(stderr, "No hostname set. Please use -h.\n");
-    exit(1);
-  }
-  if (fDNS && !opts.mbox) {
-    fprintf(stderr, "No e-mail address set. Please use -m.\n");
-    exit(1);
-  }
+  // The earlier ParseCommandLine() validation guarantees that
+  // zoneHosts.size() == zoneNs.size() == zoneMbox.size(), so we don't
+  // need to re-check the individual vectors here.
   FILE *f = fopen("dnsseed.dat","r");
   if (f) {
     printf("Loading dnsseed.dat...");
@@ -586,13 +819,33 @@ int main(int argc, char **argv) {
   }
   pthread_t threadDns, threadSeed, threadDump, threadStats;
   if (fDNS) {
-    printf("Starting %i DNS threads for %s on %s (port %i)...", opts.nDnsThreads, opts.host, opts.ns, opts.nPort);
+    printf("Starting %zu DNS threads on port %i for %zu zone(s):\n",
+           opts.nDnsThreads * opts.vListenAddrs.size(), opts.nPort, opts.zoneHosts.size());
+    for (size_t a = 0; a < opts.vListenAddrs.size(); ++a)
+      printf("  listen[%zu]: address=%s threads=%i\n",
+             a, opts.vListenAddrs[a].c_str(), opts.nDnsThreads);
+    for (size_t z = 0; z < opts.zoneHosts.size(); ++z) {
+      // Join zoneNs[z] for the banner so operators can confirm at a
+      // glance that all NS hostnames they passed via comma-list landed.
+      std::string nsjoined;
+      for (size_t j = 0; j < opts.zoneNs[z].size(); ++j) {
+        if (j) nsjoined += ",";
+        nsjoined += opts.zoneNs[z][j];
+      }
+      printf("  zone[%zu]: host=%s ns=%s mbox=%s\n",
+             z, opts.zoneHosts[z].c_str(),
+             nsjoined.c_str(), opts.zoneMbox[z].c_str());
+    }
     dnsThread.clear();
-    for (int i=0; i<opts.nDnsThreads; i++) {
-      dnsThread.push_back(new CDnsThread(&opts, i));
-      pthread_create(&threadDns, NULL, ThreadDNS, dnsThread[i]);
-      printf(".");
-      Sleep(20);
+    // -d threads for every listen address. The address strings live in
+    // `opts` for the whole run, so the threads can keep pointers to them.
+    for (size_t a = 0; a < opts.vListenAddrs.size(); ++a) {
+      for (int i=0; i<opts.nDnsThreads; i++) {
+        dnsThread.push_back(new CDnsThread(&opts, (int)dnsThread.size(), opts.vListenAddrs[a].c_str()));
+        pthread_create(&threadDns, NULL, ThreadDNS, dnsThread.back());
+        printf(".");
+        Sleep(20);
+      }
     }
     printf("done\n");
   }

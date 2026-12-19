@@ -1,9 +1,19 @@
+// Copyright (c) 2024-2026 The Rincoin developers
+// Originally derived from bitcoin-seeder by Pieter Wuille (sipa).
+// Distributed under the MIT/X11 software license, see the accompanying
+// file COPYING or http://www.opensource.org/licenses/mit-license.php.
 #include "db.h"
 #include <stdlib.h>
 
 using namespace std;
 
 int nMinimumHeight = 0;
+int nPreferVersion = 0;
+// 0 = "no cutoff configured". main() sets the appropriate default
+// (mainnet 840000, testnet 4200, regtest 600) and `--customizedhalvingheight`
+// can override it. Declared in db.h.
+int nCustomizedHalvingHeight = 0;
+std::atomic<int> nBestSeenHeight{0};
 
 void CAddrInfo::Update(bool good) {
   uint32_t now = time(NULL);
@@ -82,9 +92,17 @@ void CAddrDb::Good_(const CService &addr, int clientV, std::string clientSV, int
   info.blocks = blocks;
   info.services = services;
   info.Update(true);
-  if (info.IsGood() && goodId.count(id)==0) {
+  // Re-evaluate membership in goodId on every successful test. IsGood() can
+  // turn false for a reachable peer without the peer ever failing a test:
+  // once nBestSeenHeight crosses the customized-halving cutoff, peers that
+  // still announce a protocol version below 70019 must leave the DNS
+  // answers, and the answers are built from goodId alone.
+  if (info.IsGood()) {
     goodId.insert(id);
 //    printf("%s: good; %i good nodes now\n", ToString(addr).c_str(), (int)goodId.size());
+  } else {
+    goodId.erase(id);
+//    printf("%s: no longer good; %i good nodes left\n", ToString(addr).c_str(), (int)goodId.size());
   }
   nDirty++;
   ourId.push_back(id);
@@ -180,9 +198,13 @@ void CAddrDb::GetIPs_(set<CNetAddr>& ips, uint64_t requestedFlags, int max, cons
     return;
   }
   std::vector<int> goodIdFiltered;
+  std::vector<int> goodIdPreferred; // subset announcing at least nPreferVersion (only with --preferversion)
   for (std::set<int>::const_iterator it = goodId.begin(); it != goodId.end(); it++) {
-    if ((idToInfo[*it].services & requestedFlags) == requestedFlags)
+    if ((idToInfo[*it].services & requestedFlags) == requestedFlags) {
       goodIdFiltered.push_back(*it);
+      if (nPreferVersion > 0 && idToInfo[*it].clientVersion >= nPreferVersion)
+        goodIdPreferred.push_back(*it);
+    }
   }
 
   if (!goodIdFiltered.size())
@@ -194,6 +216,16 @@ void CAddrDb::GetIPs_(set<CNetAddr>& ips, uint64_t requestedFlags, int max, cons
     max = 1;
 
   set<int> ids;
+  // --preferversion: take from the preferred nodes first, by the same rule (a random
+  // sample of at most half of them), then top up from all good nodes as usual.
+  if (!goodIdPreferred.empty()) {
+    size_t want = goodIdPreferred.size() / 2;
+    if (want < 1) want = 1;
+    if (want > (size_t)max) want = max;
+    while (ids.size() < want) {
+      ids.insert(goodIdPreferred[rand() % goodIdPreferred.size()]);
+    }
+  }
   while (ids.size() < max) {
     ids.insert(goodIdFiltered[rand() % goodIdFiltered.size()]);
   }
