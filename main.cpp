@@ -48,14 +48,18 @@ public:
   std::vector<std::vector<std::string>> zoneNs;
   std::vector<std::string> zoneMbox;
   const char *tor;
-  const char *ip_addr;
+  // Listen addresses in the form dns.cpp binds: IPv6 text, with IPv4
+  // written as ::FFFF:a.b.c.d. Filled from -a, which may be repeated;
+  // every address gets a UDP socket of its own. Without -a it holds the
+  // single wildcard "::".
+  std::vector<std::string> vListenAddrs;
   const char *ipv4_proxy;
   const char *ipv6_proxy;
   const char *magic;
   std::vector<string> vSeeds;
   std::set<uint64_t> filter_whitelist;
 
-  CDnsSeedOpts() : nThreads(96), nDnsThreads(4), ip_addr("::"), nPort(53), nP2Port(0), nMinimumHeight(0), nCustomizedHalvingHeightOpt(-1), nPreferVersionOpt(0), tor(NULL), fUseTestNet(false), fWipeBan(false), fWipeIgnore(false), ipv4_proxy(NULL), ipv6_proxy(NULL), magic(NULL) {}
+  CDnsSeedOpts() : nThreads(96), nDnsThreads(4), nPort(53), nP2Port(0), nMinimumHeight(0), nCustomizedHalvingHeightOpt(-1), nPreferVersionOpt(0), tor(NULL), fUseTestNet(false), fWipeBan(false), fWipeIgnore(false), ipv4_proxy(NULL), ipv6_proxy(NULL), magic(NULL) {}
 
   void ParseCommandLine(int argc, char **argv) {
     static const char *help = "Rincoin community seeder\n"
@@ -74,8 +78,10 @@ public:
                               "-m <mbox>       E-Mail address reported in SOA records (replace '@' with '.').\n"
                               "                Must be supplied once per -h.\n"
                               "-t <threads>    Number of crawlers to run in parallel (default 96)\n"
-                              "-d <threads>    Number of DNS server threads (default 4)\n"
-                              "-a <address>    Address to listen on (default ::)\n"
+                              "-d <threads>    Number of DNS server threads per listen address (default 4)\n"
+                              "-a <address>    Address to listen on (default ::). Repeat -a to listen on\n"
+                              "                several addresses; each one gets its own socket, e.g.\n"
+                              "                -a 192.0.2.10 -a 2001:db8::10\n"
                               "-p <port>       UDP port to listen on (default 53)\n"
                               "-o <ip:port>    Tor proxy IP/Port\n"
                               "-i <ip:port>    IPV4 SOCKS5 proxy IP/Port\n"
@@ -190,14 +196,23 @@ public:
         }
 
         case 'a': {
-          if (strchr(optarg, ':')==NULL) {
-            char* ip4_addr = (char*) malloc(strlen(optarg)+8);
-            strcpy(ip4_addr, "::FFFF:");
-            strcat(ip4_addr, optarg);
-            ip_addr = ip4_addr;
-          } else {
-            ip_addr = optarg;
+          // May be repeated. An address given twice (in any spelling)
+          // is kept once; one that does not parse is kept as typed, so
+          // that the DNS threads report it.
+          std::string a = strchr(optarg, ':')==NULL ? std::string("::FFFF:") + optarg : std::string(optarg);
+          struct in6_addr parsed;
+          bool fDuplicate = false;
+          if (inet_pton(AF_INET6, a.c_str(), &parsed) == 1) {
+            for (size_t i = 0; i < vListenAddrs.size(); ++i) {
+              struct in6_addr other;
+              if (inet_pton(AF_INET6, vListenAddrs[i].c_str(), &other) == 1 &&
+                  memcmp(&parsed, &other, sizeof(parsed)) == 0) {
+                fDuplicate = true;
+                break;
+              }
+            }
           }
+          if (!fDuplicate) vListenAddrs.push_back(a);
           break;
         }
 
@@ -291,6 +306,7 @@ public:
         }
       }
     }
+    if (vListenAddrs.empty()) vListenAddrs.push_back("::");
     if (filter_whitelist.empty()) {
         filter_whitelist.insert(NODE_NETWORK); // x1
         filter_whitelist.insert(NODE_NETWORK | NODE_BLOOM); // x5
@@ -440,7 +456,7 @@ public:
     }
   }
 
-  CDnsThread(CDnsSeedOpts* opts, int idIn) : id(idIn) {
+  CDnsThread(CDnsSeedOpts* opts, int idIn, const char *addrIn) : id(idIn) {
     // Build per-thread dns_opt_t. The zones vector is shared
     // structurally (same content) between every DNS thread; each thread
     // keeps its own copy so its statistics counters can be updated
@@ -457,7 +473,7 @@ public:
     dns_opt.datattl = 3600;
     dns_opt.nsttl = 40000;
     dns_opt.cb = GetIPList;
-    dns_opt.addr = opts->ip_addr;
+    dns_opt.addr = addrIn;
     dns_opt.port = opts->nPort;
     dns_opt.nRequests = 0;
     dns_opt.nAnswered = 0;
@@ -477,8 +493,8 @@ public:
     // privileged port 53 \u2014 see dns.cpp for the underlying message).
     int rv = dnsserver(&dns_opt);
     fprintf(stderr, "ERROR: DNS thread #%d exiting (dnsserver returned %d) \u2014"
-                    " no further DNS responses from this thread on port %d\n",
-            id, rv, dns_opt.port);
+                    " no further DNS responses from this thread on %s port %d\n",
+            id, rv, dns_opt.addr, dns_opt.port);
     fflush(stderr);
   }
 };
@@ -799,8 +815,11 @@ int main(int argc, char **argv) {
   }
   pthread_t threadDns, threadSeed, threadDump, threadStats;
   if (fDNS) {
-    printf("Starting %i DNS threads on port %i for %zu zone(s):\n",
-           opts.nDnsThreads, opts.nPort, opts.zoneHosts.size());
+    printf("Starting %zu DNS threads on port %i for %zu zone(s):\n",
+           opts.nDnsThreads * opts.vListenAddrs.size(), opts.nPort, opts.zoneHosts.size());
+    for (size_t a = 0; a < opts.vListenAddrs.size(); ++a)
+      printf("  listen[%zu]: address=%s threads=%i\n",
+             a, opts.vListenAddrs[a].c_str(), opts.nDnsThreads);
     for (size_t z = 0; z < opts.zoneHosts.size(); ++z) {
       // Join zoneNs[z] for the banner so operators can confirm at a
       // glance that all NS hostnames they passed via comma-list landed.
@@ -814,11 +833,15 @@ int main(int argc, char **argv) {
              nsjoined.c_str(), opts.zoneMbox[z].c_str());
     }
     dnsThread.clear();
-    for (int i=0; i<opts.nDnsThreads; i++) {
-      dnsThread.push_back(new CDnsThread(&opts, i));
-      pthread_create(&threadDns, NULL, ThreadDNS, dnsThread[i]);
-      printf(".");
-      Sleep(20);
+    // -d threads for every listen address. The address strings live in
+    // `opts` for the whole run, so the threads can keep pointers to them.
+    for (size_t a = 0; a < opts.vListenAddrs.size(); ++a) {
+      for (int i=0; i<opts.nDnsThreads; i++) {
+        dnsThread.push_back(new CDnsThread(&opts, (int)dnsThread.size(), opts.vListenAddrs[a].c_str()));
+        pthread_create(&threadDns, NULL, ThreadDNS, dnsThread.back());
+        printf(".");
+        Sleep(20);
+      }
     }
     printf("done\n");
   }

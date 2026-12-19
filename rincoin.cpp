@@ -89,7 +89,7 @@ class CNode {
     // Format follows BIP14 (slash-delimited), in the same style as the
     // "/RincoinCommunityCore:x.y.z/" of the node software. Peers display
     // this in `getpeerinfo` so node operators can recognise the seeder.
-    string ver = "/RincoinCommunitySeeder:2.1.1/";
+    string ver = "/RincoinCommunitySeeder:2.1.2/";
     uint8_t fRelayTxs = 0;
     vSend << PROTOCOL_VERSION << nLocalServices << nTime << you << me << nLocalNonce << ver << nBestHeight << fRelayTxs;
     EndMessage();

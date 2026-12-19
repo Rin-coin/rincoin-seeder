@@ -22,8 +22,10 @@ Features:
 * serves multiple DNS zones from a single process / single UDP/53
   socket (e.g. `seed.rincoin.tech`, `seed.second.domain.org`,
   `seed.otherdomain.net`).
+* listens on several addresses at once: repeat `-a`, and each address
+  gets its own UDP socket (since 2.1.2).
 * announces protocol version 70019 + subver
-  `/RincoinCommunitySeeder:2.1.1/`, in line with the Rincoin Community
+  `/RincoinCommunitySeeder:2.1.2/`, in line with the Rincoin Community
   Core 1.2 line, and so meets the peer protocol floor (70019 since
   1.2.1) that the nodes enforce from the height-840,000 transition on.
 * exposes per-thread DNS counters (`nRequests`, `nAnswered`,
@@ -173,7 +175,7 @@ PROTOCOL VERSION & SUBVER
 -------------------------
 
 The seeder advertises `PROTOCOL_VERSION = 70019` and the subver
-string `/RincoinCommunitySeeder:2.1.1/`, the same protocol version
+string `/RincoinCommunitySeeder:2.1.2/`, the same protocol version
 and the same naming style as the Rincoin Community Core 1.2 line
 (`/RincoinCore:1.2.1/`). Both are defined at compile time in
 `serialize.h` and `rincoin.cpp` respectively.
@@ -295,9 +297,15 @@ Two things bite operators every time:
         ExecStart=/var/rinseed/dnsseed -a <public-ip> ...
 
     Don't disable `systemd-resolved` unless you know what else on the
-    box depends on it. If you also need IPv6 service, run a second
-    seeder process with `-a <public-ipv6>`; the upstream code only
-    supports a single `-a`.
+    box depends on it. If you also need IPv6 service, repeat `-a`
+    (since 2.1.2):
+
+        ExecStart=/var/rinseed/dnsseed -a <public-ipv4> -a <public-ipv6> ...
+
+    Each `-a` gets a UDP socket of its own, bound to that address only,
+    so none of them overlaps the `127.0.0.5x` stubs. `-d` sets the
+    number of DNS threads per address. Without `-a` the seeder listens
+    on `[::]` as before.
 
 3.  **In-bailiwick NS glue.** If you delegate `seed.example.net` to
     `ns1.seed.example.net`, the parent zone (`example.net`) must
